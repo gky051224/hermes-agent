@@ -707,6 +707,34 @@ def test_named_owner_without_a_home_never_falls_back_to_root(multiplex_homes):
     assert _session_ids(root / "state.db") == set()
 
 
+@pytest.mark.parametrize("warm_cache", [False, True])
+def test_run_elsewhere_profile_does_not_reopen_routing_store(multiplex_homes, warm_cache):
+    """#170122: stale routes may survive a backend handoff, but must not open its store."""
+    from hermes_cli.profiles_run_elsewhere import (
+        clear_profile_run_elsewhere, mark_profile_run_elsewhere,
+    )
+
+    root, profile = multiplex_homes
+    store = _multiplex_store(root)
+    key = "agent:fitness:telegram:dm:1"
+    if warm_cache:
+        assert store._profile_home_for_key(key) == profile
+    mark_profile_run_elsewhere("fitness", "sandbox-plugin", root=root)
+    try:
+        assert store._persistence_for_key(key) is None
+        assert not (profile / "state.db").exists()
+        assert _session_ids(root / "state.db") == set()
+    finally:
+        clear_profile_run_elsewhere("fitness", "sandbox-plugin", root=root)
+
+    # Clearing the marker makes the same route usable again, without flushing the home cache.
+    db = store._persistence_for_key(key)
+    assert db is not None
+    seed_session(db, "resumed-route", "telegram")
+    assert _session_ids(profile / "state.db") == {"resumed-route"}
+    assert _session_ids(root / "state.db") == set()
+
+
 def test_profile_resolution_failure_fails_closed(multiplex_homes, monkeypatch):
     """A resolver error must not degrade into an ambient write either.
 

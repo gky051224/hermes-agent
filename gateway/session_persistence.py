@@ -290,6 +290,12 @@ class SessionPersistenceMixin(SessionStoreHost):
                 "gateway.session: profile %r has no resolvable home (key %r); refusing to fall "
                 "back to the ambient store", profile, session_key)
             return None
+        # Unserving closes the profile's handles, but its routing keys intentionally survive.
+        # Check the ownership marker on every lookup (including cached homes) so housekeeping
+        # cannot reopen the remote backend's database until the profile is served here again.
+        from hermes_cli.profiles_run_elsewhere import home_runs_elsewhere
+        if home_runs_elsewhere(home):
+            return None
         try:
             return self._open_persistence_for_active_scope(home=home)
         except (AttributeError, RuntimeError):

@@ -1123,7 +1123,7 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
 
     async def _completion_delivery_ready(self, evt: dict) -> bool:
         """Unavailable owners/transports must not spend a durable delivery attempt."""
-        from gateway.wake import adapter_supports_push
+        from gateway.wake import adapter_supports_push, api_completion_delivery_ready
 
         parent_session_id = str(evt.get("parent_session_id") or "").strip()
         if parent_session_id:
@@ -1153,13 +1153,9 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
         warned.discard(key)
         evt.pop("_no_transport", None)
         if not adapter_supports_push(adapter):
-            ensure = getattr(adapter, "_ensure_store", None)
-            try:
-                if not callable(ensure) or await asyncio.to_thread(ensure) is None:
-                    return False
-            except Exception:
-                logger.debug("Async-completion delivery DB unavailable", exc_info=True)
-                return False
+            target = (_raw_process_event_session_id(evt) if source is None else
+                      str(evt.get("origin_session_id") or source.chat_id or ""))
+            return await api_completion_delivery_ready(adapter, evt, target)
         return True
 
     async def _preflight_completion_delivery(self, evt: dict, claim: Optional[_CompletionClaim] = None) -> _CompletionClaim:

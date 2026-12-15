@@ -190,3 +190,49 @@ def test_persist_delegation_delivery_raises_without_db():
         ))
 
 
+@pytest.mark.parametrize("source", ["tui", "desktop", "api_server"])
+def test_raw_delegation_delivery_respects_session_surface(tmp_path, source):
+    """#170202: a stateless gateway must not consume legacy desktop/TUI wake notices."""
+    from gateway.run import GatewayRunner
+    from gateway.wake import WakeNotAccepted, persist_delegation_delivery
+    from persistence_assembly import open_persistence, profile_scope
+    from tests.fixtures.storage_read import transcript_rows
+    from tests.fixtures.storage_seed import seed_session
+
+    store = open_persistence(profile_scope(home=tmp_path))
+    sid = "raw-parent"
+
+    class DbAdapter(ApiServerLikeAdapter):
+        def _ensure_store(self):
+            return store
+
+        def _store_beside(self, _db):
+            return store
+
+    adapter = DbAdapter()
+    runner = object.__new__(GatewayRunner)
+    runner.adapters = {Platform.API_SERVER: adapter}
+    runner._build_process_event_source = lambda _evt: None
+    evt = {"type": "async_delegation", "delegation_id": "d1", "session_key": sid,
+           "origin_session_id": sid}
+
+    async def exercise():
+        ready = await runner._completion_delivery_ready(evt)
+        if source == "api_server":
+            assert ready is True
+            await persist_delegation_delivery(adapter, text="worker result", session_id=sid, evt=evt)
+            assert len(transcript_rows(store, sid)) == 1
+        else:
+            assert ready is False
+            assert evt["_no_transport"] is True
+            with pytest.raises(WakeNotAccepted):
+                await persist_delegation_delivery(adapter, text="worker result", session_id=sid, evt=evt)
+            assert transcript_rows(store, sid) == []
+
+    try:
+        seed_session(store, sid, source)
+        asyncio.run(exercise())
+    finally:
+        store.close()
+
+

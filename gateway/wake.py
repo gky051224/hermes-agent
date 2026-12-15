@@ -219,6 +219,21 @@ async def persist_delegation_delivery(adapter: Any, *, text: str, session_id: st
     if store is None:
         raise RuntimeError("persist_delegation_delivery: api_server SessionDB unavailable — "
                            f"cannot persist completion for session {session_id}")
+    session_id = await resolve_api_delegation_target(store, session_id)
+    from persistence.conversation.messages import DelegationDelivery
+    await store.aio.messages.append_delegation_delivery(
+        session_id, DelegationDelivery(text, _delegation_display_metadata(evt or {})))
+    logger.info(
+        "async delegation completion persisted as delivery row for api_server session %s (no wake turn)", session_id
+    )
+
+
+async def resolve_api_delegation_target(store: Any, session_id: str) -> str:
+    """Resolve a stateless result target without taking over a local conversation's wake.
+
+    Legacy Desktop/TUI sessions also have raw ids. They own their next turn through the
+    local completion consumer, not through the stateless API delivery ledger.
+    """
     # #98619: the parent run may have compressed/rotated between dispatch and this detached
     # completion — the captured origin id is then a closed parent and the append below is
     # rejected with CompressionSessionClosedError forever (the watcher retries the same stale
@@ -231,12 +246,33 @@ async def persist_delegation_delivery(adapter: Any, *, text: str, session_id: st
             session_id = str(resolved)
     except Exception:
         logger.debug("delegation delivery continuation resolve failed for %s", session_id, exc_info=True)
-    from persistence.conversation.messages import DelegationDelivery
-    await store.aio.messages.append_delegation_delivery(
-        session_id, DelegationDelivery(text, _delegation_display_metadata(evt or {})))
-    logger.info(
-        "async delegation completion persisted as delivery row for api_server session %s (no wake turn)", session_id
-    )
+    row = await store.aio.sessions.get(session_id)
+    if row is not None and row.source in {"tui", "desktop", "gui", "local"}:
+        raise WakeNotAccepted("delegation completion belongs to a local session consumer")
+    return session_id
+
+
+async def api_completion_delivery_ready(adapter: Any, evt: dict, session_id: str) -> bool:
+    """Check stateless delivery ownership before a gateway claims the durable result."""
+    ensure = getattr(adapter, "_ensure_store", None)
+    try:
+        db = await asyncio.to_thread(ensure) if callable(ensure) else None
+        if db is None:
+            return False
+        store_beside = getattr(adapter, "_store_beside", None)
+        if evt.get("type") == "async_delegation" and callable(store_beside):
+            store = store_beside(db)
+            if store is None:
+                return False
+            await resolve_api_delegation_target(store, session_id)
+    except WakeNotAccepted:
+        # Another surface owns this result; leave it pending without spending an attempt.
+        evt["_no_transport"] = True
+        return False
+    except Exception:
+        logger.debug("Async-completion delivery DB unavailable", exc_info=True)
+        return False
+    return True
 
 
 async def _self_post_chat_completion(adapter: Any, *, text: str, session_id: str,
